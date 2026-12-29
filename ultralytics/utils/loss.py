@@ -499,6 +499,94 @@ class v8DetectionLoss:
         return loss * batch_size, loss_detach
 
 
+class v8DetectionIntensityLoss(v8DetectionLoss):
+    """Detection criterion with a class-conditional intensity classification loss."""
+
+    def __init__(
+        self, model: torch.nn.Module, tal_topk: int = 10, tal_topk2: int | None = None
+    ):
+        """Initialize detection and intensity loss components."""
+        super().__init__(model, tal_topk=tal_topk, tal_topk2=tal_topk2)
+        self.head = model.model[-1]
+        self.loss_names = (*self.loss_names, "int_loss")
+
+    def loss(self, preds: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Calculate detection and positive-anchor intensity losses."""
+        batch_size = preds["boxes"].shape[0]
+        loss = torch.zeros(4, device=self.device)  # box, cls, dfl, intensity
+        (fg_mask, target_gt_idx, _, _, _), det_loss, _ = self.get_assigned_targets_and_loss(preds, batch)
+        # NOTE: re-assign index for consistency for now. Need to be removed in the future.
+        loss[0], loss[1], loss[2] = det_loss[0], det_loss[1], det_loss[2]
+        loss[3] = self.calculate_intensity_loss(fg_mask, target_gt_idx, preds["int"], batch)
+        loss[3] *= self.hyp.int  # intensity gain
+        return loss * batch_size, dict(zip(self.loss_names, loss.detach()))
+
+    def calculate_intensity_loss(
+        self,
+        fg_mask: torch.Tensor,
+        target_gt_idx: torch.Tensor,
+        pred_intensity: torch.Tensor,
+        batch: dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """Calculate the class-conditional intensity loss for positive anchors.
+
+        Args:
+            fg_mask (torch.Tensor): Binary tensor of shape (BS, N_anchors) indicating positive anchors.
+            target_gt_idx (torch.Tensor): Ground-truth target indices for anchors, shape (BS, N_anchors).
+            pred_intensity (torch.Tensor): Intensity logits of shape (BS, nc * ni, N_anchors).
+            batch (dict[str, torch.Tensor]): Batch labels containing class, image-index, and intensity targets.
+
+        Returns:
+            (torch.Tensor): Scalar mean cross-entropy over positive anchors.
+        """
+        if not fg_mask.any():
+            return pred_intensity.sum() * 0.0
+
+        if "intensity" not in batch:
+            raise KeyError("Intensity-aware detection training requires an 'intensity' target for every box.")
+
+        batch_size = pred_intensity.shape[0]
+        pred_intensity = pred_intensity.permute(0, 2, 1).contiguous().view(batch_size, -1, self.nc, self.head.ni)
+        batch_idx = batch["batch_idx"].view(-1).long()
+        classes = batch["cls"].view(-1).long()
+        intensities = batch["intensity"].view(-1).long() - 1
+        if len(batch_idx) != len(classes) or len(classes) != len(intensities):
+            raise ValueError("Each detection target must have exactly one class and one intensity label.")
+
+        per_anchor_logits = []
+        per_anchor_targets = []
+        per_anchor_masks = []
+        for image_idx in range(batch_size):
+            positive = fg_mask[image_idx]
+            if not positive.any():
+                continue
+
+            image_targets = batch_idx == image_idx
+            target_indices = target_gt_idx[image_idx, positive]
+            target_classes = classes[image_targets][target_indices]
+            target_intensities = intensities[image_targets][target_indices]
+            if ((target_intensities < 0) | (target_intensities >= self.head.ni)).any():
+                raise ValueError(f"Intensity targets must be in the range 1..{self.head.ni}.")
+            valid_levels = self.head.int_mask[target_classes, target_intensities]
+            if not valid_levels.all():
+                raise ValueError("An intensity target is not allowed by the class intensity mask.")
+
+            logits = pred_intensity[image_idx, positive]
+            per_anchor_logits.append(
+                logits[torch.arange(len(target_classes), device=pred_intensity.device), target_classes]
+            )
+            per_anchor_targets.append(target_intensities)
+            per_anchor_masks.append(self.head.int_mask[target_classes])
+
+        logits = torch.cat(per_anchor_logits, dim=0)
+        targets = torch.cat(per_anchor_targets, dim=0)
+        allowed_levels = torch.cat(per_anchor_masks, dim=0)
+        logits = logits.masked_fill(~allowed_levels, float("-inf"))
+        pred_cdf = logits.float().softmax(dim=1).cumsum(dim=1)
+        target_cdf = F.one_hot(targets, num_classes=self.head.ni).cumsum(dim=1).to(pred_cdf.dtype)
+        return (pred_cdf[:, :-1] - target_cdf[:, :-1]).abs().sum(dim=1).mean() / max(self.head.ni - 1, 1)
+
+
 class v8SegmentationLoss(v8DetectionLoss):
     """Criterion class for computing training losses for YOLOv8 segmentation."""
 
@@ -564,7 +652,7 @@ class v8SegmentationLoss(v8DetectionLoss):
                 sem_masks.scatter_(1, sem_idx.long(), (present != 0).float())  # zero at uncovered pixels
 
                 loss[4] = self.bcedice_loss(pred_semantic, sem_masks)
-                loss[4].mul_(self.hyp.box)  # seg gain
+                loss[4].mul_(self.hyp.sem)  # semantic segmentation gain
 
         # WARNING: lines below prevent Multi-GPU DDP 'unused gradient' PyTorch errors, do not remove
         else:
@@ -572,7 +660,7 @@ class v8SegmentationLoss(v8DetectionLoss):
             if pred_semantic is not None:
                 loss[4].add_((pred_semantic * 0).sum())
 
-        loss[1].mul_(self.hyp.box)  # seg gain
+        loss[1].mul_(self.hyp.seg)  # seg gain
         return loss * batch_size, dict(zip(self.loss_names, loss.detach()))  # loss(box, seg, cls, dfl, semantic)
 
     def calculate_segmentation_loss(
@@ -675,6 +763,68 @@ class SegmentLoss26(v8SegmentationLoss):
         return super().get_assigned_targets_and_loss(
             preds, batch, pd_coef=pd_coef, mask_scale=mask_scale, proto=proto, gt_masks=gt_masks
         )
+
+
+class v8SegmentationIntensityLoss(v8SegmentationLoss, v8DetectionIntensityLoss):
+    """Segmentation criterion with a class-conditional intensity classification loss."""
+
+    def __init__(self, model: torch.nn.Module, tal_topk: int = 10, tal_topk2: int | None = None):
+        """Initialize segmentation and intensity loss components."""
+        super().__init__(model, tal_topk, tal_topk2)
+        self.loss_names = (*self.loss_names[:-2], self.loss_names[-1], self.loss_names[-2])
+
+    def loss(self, preds: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict]:
+        """Calculate and return detection, segmentation, semantic, and intensity losses."""
+        pred_masks, proto = preds["mask_coefficient"].permute(0, 2, 1).contiguous(), preds["proto"]
+        loss = torch.zeros(6, device=self.device)  # box, seg, cls, dfl, semantic, intensity
+        if isinstance(proto, tuple) and len(proto) == 2:
+            proto, pred_semantic = proto
+        else:
+            pred_semantic = None
+        (fg_mask, target_gt_idx, target_bboxes, _, _), det_loss, _ = self.get_assigned_targets_and_loss(preds, batch)
+        loss[0], loss[2], loss[3] = det_loss[0], det_loss[1], det_loss[2]
+        loss[5] = self.calculate_intensity_loss(fg_mask, target_gt_idx, preds["int"], batch)
+        loss[5].mul_(self.hyp.int)
+
+        batch_size, _, mask_h, mask_w = proto.shape
+        if fg_mask.sum():
+            masks = batch["masks"].to(self.device).float()
+            if tuple(masks.shape[-2:]) != (mask_h, mask_w):
+                proto = interpolate_bilinear(proto, masks.shape[-2:])
+            imgsz = torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=pred_masks.dtype) * self.stride[0]
+            loss[1] = self.calculate_segmentation_loss(
+                fg_mask,
+                masks,
+                target_gt_idx,
+                target_bboxes,
+                batch["batch_idx"].view(-1, 1),
+                proto,
+                pred_masks,
+                imgsz,
+            )
+            if pred_semantic is not None:
+                sem_idx = batch["sem_masks"].to(self.device, dtype=torch.float32).unsqueeze(1)
+                present = masks.unsqueeze(1)
+                size = pred_semantic.shape[2:]
+                if sem_idx.shape[2:] != size:
+                    sem_idx = F.interpolate(sem_idx, size, mode="nearest")
+                    present = F.interpolate(present, size, mode="nearest")
+                if not self.overlap:
+                    counts = torch.zeros(batch_size, 1, *size, dtype=torch.int32, device=self.device)
+                    present = counts.index_add_(
+                        0, batch["batch_idx"].view(-1).long().to(self.device), (present != 0).int()
+                    )
+                sem_masks = masks.new_zeros(batch_size, self.nc, *size)
+                sem_masks.scatter_(1, sem_idx.long(), (present != 0).float())
+                loss[4] = self.bcedice_loss(pred_semantic, sem_masks)
+                loss[4].mul_(self.hyp.sem)
+        else:
+            loss[1].add_((proto * 0).sum() + (pred_masks * 0).sum())
+            if pred_semantic is not None:
+                loss[4].add_((pred_semantic * 0).sum())
+
+        loss[1].mul_(self.hyp.seg)
+        return loss * batch_size, dict(zip(self.loss_names, loss.detach()))
 
 
 class v8PoseLoss(v8DetectionLoss):

@@ -3,7 +3,7 @@
 # Global configuration YAML with settings and hyperparameters for YOLO training, validation, prediction and export
 # For documentation see https://docs.ultralytics.com/usage/cfg
 
-task: detect # (str) YOLO task, i.e. detect, segment, semantic, depth, classify, pose, obb
+task: detect # (str) YOLO task, i.e. detect, segment, semantic, depth, classify, pose, obb, detect-intensity, segment-intensity
 mode: train # (str) YOLO mode, i.e. train, val, predict, export, track, benchmark
 
 # Train settings -------------------------------------------------------------------------------------------------------
@@ -106,6 +106,9 @@ box: 7.5 # (float) box loss gain
 cls: 0.5 # (float) classification loss gain
 cls_pw: 0.0 # (float) class weights power for handling class imbalance (0.0=disable, 1.0=full inverse frequency)
 dfl: 1.5 # (float) box distance loss gain (DFL when reg_max > 1, L1 on DFL-free YOLO26)
+seg: 7.5 # (float) segmentation loss gain
+sem: 7.5 # (float) semantic segmentation loss gain
+int: 1.0 # (float) intensity ordinal classification loss gain
 pose: 12.0 # (float) pose loss gain (pose tasks)
 kobj: 1.0 # (float) keypoint objectness loss gain (pose tasks)
 rle: 1.0 # (float) rle loss gain (pose tasks)

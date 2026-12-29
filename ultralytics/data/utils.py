@@ -448,15 +448,20 @@ def verify_image_label(args: tuple) -> tuple | list:
     """Verify one image-label pair.
 
     Args:
-        args (tuple): Tuple of (im_file, lb_file, prefix, keypoint, num_cls, nkpt, ndim, single_cls).
+        args (tuple): Tuple of (im_file, lb_file, prefix, keypoint, num_cls, nkpt, ndim, single_cls), optionally followed
+            by (use_intensity, num_intensities, intensity_mask).
 
     Returns:
-        (tuple | list): Tuple of (im_file, lb, shape, segments, keypoints, nm, nf, ne, nc, msg), where lb is an (N, 5)
-            array of [cls, x, y, w, h] labels, shape is (H, W), segments is a list of (K, 2) arrays, keypoints is an (N,
-            nkpt, 3) array or None, nm, nf, ne, and nc are missing, found, empty, and corrupt counts, and msg is a log
-            message. For corrupt samples, a list with the first five items set to None is returned.
+        (tuple | list): Tuple of (im_file, lb, shape, segments, keypoints, nm, nf, ne, nc, msg), where lb contains
+            [cls, x, y, w, h] or [cls, x, y, w, h, intensity] rows, shape is (H, W), segments is a list of (K, 2)
+            arrays, keypoints is an (N, nkpt, 3) array or None, nm, nf, ne, and nc are missing, found, empty, and corrupt
+            counts, and msg is a log message. For corrupt samples, a list with the first five items set to None is
+            returned.
     """
-    im_file, lb_file, prefix, keypoint, num_cls, nkpt, ndim, single_cls = args
+    im_file, lb_file, prefix, keypoint, num_cls, nkpt, ndim, single_cls, *extra = args
+    use_intensity = extra[0] if len(extra) > 0 else False
+    num_intensities = extra[1] if len(extra) > 1 else 0
+    intensity_mask = extra[2] if len(extra) > 2 else None
     # Number (missing, found, empty, corrupt), message, segments, keypoints
     nm, nf, ne, nc, msg, segments, keypoints = 0, 0, 0, 0, "", [], None
     try:
@@ -467,7 +472,34 @@ def verify_image_label(args: tuple) -> tuple | list:
         if os.path.isfile(lb_file):
             nf = 1  # label found
             with open(lb_file, encoding="utf-8") as f:
-                lb = [x.split() for x in f.read().strip().splitlines() if x.strip()]
+                rows = [x.split() for x in f.read().strip().splitlines() if x.strip()]
+            if use_intensity:
+                labels, intensity_levels, segment_rows = [], [], []
+                segments = []
+                for row in rows:
+                    if len(row) < 6:
+                        raise ValueError("intensity labels require a trailing intensity level")
+                    class_id = float(row[0])
+                    coordinates = np.asarray(row[1:-1], dtype=np.float32)
+                    intensity_levels.append(float(row[-1]))
+                    is_segment = len(coordinates) > 4
+                    segment_rows.append(is_segment)
+                    if is_segment:
+                        if len(coordinates) < 6 or len(coordinates) % 2:
+                            raise ValueError("segmentation labels require x/y polygon coordinate pairs")
+                        segment = coordinates.reshape(-1, 2)
+                        segments.append(segment)
+                        labels.append([class_id, *segments2boxes([segment])[0]])
+                    elif len(coordinates) == 4:
+                        labels.append([class_id, *coordinates])
+                    else:
+                        raise ValueError("detection labels require four box coordinates before intensity")
+                if any(segment_rows) and not all(segment_rows):
+                    raise ValueError("A label file cannot mix detection boxes and segmentation polygons.")
+                lb = np.asarray(labels, dtype=np.float32).reshape(-1, 5)
+                lb = np.column_stack((lb, np.asarray(intensity_levels, dtype=np.float32)))
+            else:
+                lb = rows
                 if nkpt and not keypoint:  # pose labels for a box task: keep the box, drop the keypoints
                     lb = [x[:5] if len(x) == 5 + nkpt * ndim else x for x in lb]
                 if any(len(x) > 6 for x in lb) and (not keypoint):  # is segment
@@ -481,8 +513,11 @@ def verify_image_label(args: tuple) -> tuple | list:
                     assert lb.shape[1] == (5 + nkpt * ndim), f"labels require {(5 + nkpt * ndim)} columns each"
                     points = lb[:, 5:].reshape(-1, ndim)[:, :2]
                 else:
-                    assert lb.shape[1] == 5, f"labels require 5 columns, {lb.shape[1]} columns detected"
-                    points = lb[:, 1:]
+                    expected_columns = 6 if use_intensity else 5
+                    assert lb.shape[1] == expected_columns, (
+                        f"labels require {expected_columns} columns, {lb.shape[1]} columns detected"
+                    )
+                    points = lb[:, 1:5]
                 # Coordinate points check with 1% tolerance
                 assert points.max() <= 1.01, f"non-normalized or out of bounds coordinates {points[points > 1.01]}"
                 lb_min = lb.min()
@@ -495,10 +530,27 @@ def verify_image_label(args: tuple) -> tuple | list:
                     f"Label class {int(max_cls)} exceeds dataset class count {num_cls}. "
                     f"Possible class labels are 0-{num_cls - 1}"
                 )
+                if use_intensity:
+                    intensity_levels = lb[:, 5]
+                    assert np.equal(intensity_levels, np.floor(intensity_levels)).all(), (
+                        "intensity labels must be integer levels"
+                    )
+                    assert ((intensity_levels >= 1) & (intensity_levels <= num_intensities)).all(), (
+                        f"intensity labels must be in the range 1-{num_intensities}"
+                    )
+                    if intensity_mask is not None:
+                        class_ids = lb[:, 0].astype(int)
+                        levels = intensity_levels.astype(int) - 1
+                        assert intensity_mask[class_ids, levels].all(), (
+                            "an intensity label is not allowed by the class intensity_mask"
+                        )
                 _, i = np.unique(lb, axis=0, return_index=True)
                 if len(i) < nl and segments:  # distinct polygons can share a class and box
-                    rows = np.array([c.tobytes() + s.tobytes() for c, s in zip(lb[:, 0], segments)], dtype=object)
-                    _, i = np.unique(rows, return_index=True)
+                    segment_labels = [
+                        c.tobytes() + (lb[j, 5:].tobytes() if use_intensity else b"") + s.tobytes()
+                        for j, (c, s) in enumerate(zip(lb[:, 0], segments))
+                    ]
+                    _, i = np.unique(np.asarray(segment_labels, dtype=object), return_index=True)
                 if len(i) < nl:  # duplicate row check
                     lb = lb[i]  # remove duplicates
                     if segments:
@@ -506,16 +558,18 @@ def verify_image_label(args: tuple) -> tuple | list:
                     msg = f"{prefix}{im_file}: {nl - len(i)} duplicate labels removed"
             else:
                 ne = 1  # label empty
-                lb = np.zeros((0, (5 + nkpt * ndim) if keypoint else 5), dtype=np.float32)
+                columns = (5 + nkpt * ndim) if keypoint else (6 if use_intensity else 5)
+                lb = np.zeros((0, columns), dtype=np.float32)
         else:
             nm = 1  # label missing
-            lb = np.zeros((0, (5 + nkpt * ndim) if keypoint else 5), dtype=np.float32)
+            columns = (5 + nkpt * ndim) if keypoint else (6 if use_intensity else 5)
+            lb = np.zeros((0, columns), dtype=np.float32)
         if keypoint:
             keypoints = lb[:, 5:].reshape(-1, nkpt, ndim)
             if ndim == 2:
                 kpt_mask = np.where((keypoints[..., 0] < 0) | (keypoints[..., 1] < 0), 0.0, 1.0).astype(np.float32)
                 keypoints = np.concatenate([keypoints, kpt_mask[..., None]], axis=-1)  # (nl, nkpt, 3)
-        lb = lb[:, :5]
+        lb = lb[:, :6] if use_intensity else lb[:, :5]
         return im_file, lb, shape, segments, keypoints, nm, nf, ne, nc, msg
     except Exception as e:
         nc = 1

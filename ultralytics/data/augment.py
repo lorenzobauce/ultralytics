@@ -734,10 +734,12 @@ class Mosaic(BaseMixTransform):
             return {}
         cls = []
         instances = []
+        intensities = []
         imgsz = self.imgsz * 2  # mosaic imgsz
         for labels in mosaic_labels:
             cls.append(labels["cls"])
             instances.append(labels["instances"])
+            intensities.append(labels["intensities"]) if "intensities" in labels else None
         # Final labels
         final_labels = {
             "im_file": mosaic_labels[0]["im_file"],
@@ -751,6 +753,8 @@ class Mosaic(BaseMixTransform):
         final_labels["cls"] = final_labels["cls"][good]
         if "texts" in mosaic_labels[0]:
             final_labels["texts"] = mosaic_labels[0]["texts"]
+        if intensities:
+            final_labels["intensities"] = np.concatenate(intensities, axis=0)[good]
         return final_labels
 
 
@@ -820,6 +824,8 @@ class MixUp(BaseMixTransform):
         labels2 = labels["mix_labels"][0]
         labels["instances"] = Instances.concatenate([labels["instances"], labels2["instances"]], axis=0)
         labels["cls"] = np.concatenate([labels["cls"], labels2["cls"]], 0)
+        if "intensities" in labels:
+            labels["intensities"] = np.concatenate([labels["intensities"], labels2["intensities"]], 0)
         return labels
 
     def apply_semantic(self, labels: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -993,6 +999,8 @@ class CutMix(BaseMixTransform):
 
         labels["cls"] = np.concatenate([labels["cls"], labels2["cls"][indexes2]], axis=0)
         labels["instances"] = Instances.concatenate([labels["instances"], instances2], axis=0)
+        if "intensities" in labels:
+            labels["intensities"] = np.concatenate([labels["intensities"], labels2["intensities"][indexes2]], axis=0)
         return labels
 
     def apply_semantic(self, labels: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1188,6 +1196,7 @@ class RandomPerspective(BaseTransform):
         """
         cls = labels["cls"]
         instances = labels.pop("instances")
+        intensities = labels.get("intensities")
         instances.convert_bbox(format="xyxy")
         instances.denormalize(*params["orig_shape"][::-1])
 
@@ -1220,6 +1229,8 @@ class RandomPerspective(BaseTransform):
             i &= w.min(1) * w.max(1) > 0
         labels["instances"] = new_instances[i]
         labels["cls"] = cls[i]
+        if intensities is not None:
+            labels["intensities"] = intensities[i]
         return labels
 
     def apply_bboxes(self, bboxes: np.ndarray, M: np.ndarray) -> np.ndarray:
@@ -2203,6 +2214,7 @@ class Albumentations(BaseTransform):
             key = "semantic_mask" if labels.get("semantic_mask") is not None else "depth"
             mask = labels.get(key)
             instances = labels["instances"]
+            intensities = labels.get("intensities")
             instances.convert_bbox("xywh")
             instances.normalize(*im.shape[:2][::-1])
             segments, keypoints = instances.segments, instances.keypoints
@@ -2270,6 +2282,8 @@ class Albumentations(BaseTransform):
                     instances.update(np.array(new["bboxes"], dtype=np.float32).reshape(-1, 4), keypoints=keypoints)
                 labels["img"] = new["image"]
                 labels["cls"] = cls[i].reshape(-1, 1)
+                if intensities is not None:
+                    labels["intensities"] = intensities[i].reshape(-1, 1)
                 labels["instances"] = instances
                 if mask is not None:
                     labels[key] = new["mask"]
@@ -2366,10 +2380,18 @@ class Format(BaseTransform):
         h, w = img.shape[:2] if img is not None else (0, 0)
         cls = labels.pop("cls", np.array([]))
         instances = labels.pop("instances", None)
+        intensities = labels.pop("intensities", None)
         if instances is not None:
             instances.convert_bbox(format=self.bbox_format)
             instances.denormalize(w, h)
-        return {"h": h, "w": w, "cls": cls, "instances": instances, "nl": len(instances) if instances else 0}
+        return {
+            "h": h,
+            "w": w,
+            "cls": cls,
+            "instances": instances,
+            "intensities": intensities,
+            "nl": len(instances) if instances else 0,
+        }
 
     def apply_image(self, labels: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Format image from Numpy array to PyTorch tensor.
@@ -2401,6 +2423,7 @@ class Format(BaseTransform):
         """
         cls = params.get("cls", np.array([]))
         instances = params.get("instances")
+        intensities = params.get("intensities")
         assert instances is not None, "instances are required for Format.apply_instances"
         h = params.get("h", 0)
         w = params.get("w", 0)
@@ -2412,7 +2435,9 @@ class Format(BaseTransform):
                     f"mask_ratio={self.mask_ratio} downsamples imgsz={(h, w)} masks to zero size; use mask_ratio <= {min(h, w)}"
                 )
             if nl:
-                mask_array, instances, cls = self._format_segments(instances, cls, w, h)
+                mask_array, instances, cls, sorted_idx = self._format_segments(instances, cls, w, h)
+                if intensities is not None and sorted_idx is not None:
+                    intensities = intensities[sorted_idx]
                 masks = torch.from_numpy(mask_array)
                 cls_tensor = torch.from_numpy(cls.squeeze(1))
                 if not masks.shape[0] or not cls_tensor.numel():
@@ -2432,6 +2457,8 @@ class Format(BaseTransform):
             labels["sem_masks"] = sem_masks.float()
         labels["cls"] = torch.from_numpy(cls) if nl else torch.zeros(nl, 1)
         labels["bboxes"] = torch.from_numpy(instances.bboxes) if nl else torch.zeros((nl, 4))
+        if intensities is not None:
+            labels["intensities"] = torch.from_numpy(intensities) if nl else torch.zeros(nl, 1)
         if self.return_keypoint:
             labels["keypoints"] = (
                 torch.empty(0, 3) if instances.keypoints is None else torch.from_numpy(instances.keypoints)
@@ -2486,7 +2513,7 @@ class Format(BaseTransform):
 
     def _format_segments(
         self, instances: Instances, cls: np.ndarray, w: int, h: int
-    ) -> tuple[np.ndarray, Instances, np.ndarray]:
+    ) -> tuple[np.ndarray, Instances, np.ndarray, np.ndarray | None]:
         """Convert polygon segments to bitmap masks.
 
         Args:
@@ -2500,6 +2527,7 @@ class Format(BaseTransform):
                 // mask_ratio) if mask_overlap is True.
             instances (Instances): Updated instances object with sorted segments if mask_overlap is True.
             cls (np.ndarray): Updated class labels, sorted if mask_overlap is True.
+            sorted_idx (np.ndarray | None): Instance sort indices when mask_overlap is True.
 
         Notes:
             - If self.mask_overlap is True, masks are overlapped and sorted by area.
@@ -2507,6 +2535,7 @@ class Format(BaseTransform):
             - Masks are downsampled according to self.mask_ratio.
         """
         segments = instances.segments
+        sorted_idx = None
         if self.mask_overlap:
             masks, sorted_idx = polygons2masks_overlap((h, w), segments, downsample_ratio=self.mask_ratio)
             masks = masks[None]  # (640, 640) -> (1, 640, 640)
@@ -2515,7 +2544,7 @@ class Format(BaseTransform):
         else:
             masks = polygons2masks((h, w), segments, color=1, downsample_ratio=self.mask_ratio)
 
-        return masks, instances, cls
+        return masks, instances, cls, sorted_idx
 
 
 class SemanticFormat(Format):

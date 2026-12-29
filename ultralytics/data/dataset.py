@@ -78,6 +78,7 @@ class YOLODataset(BaseDataset):
         use_segments (bool): Indicates if segmentation masks should be used.
         use_keypoints (bool): Indicates if keypoints should be used for pose estimation.
         use_obb (bool): Indicates if oriented bounding boxes should be used.
+        use_intensity (bool): Indicates if per-instance intensity labels should be used.
         data (dict): Dataset configuration dictionary.
 
     Methods:
@@ -107,17 +108,40 @@ class YOLODataset(BaseDataset):
 
         Args:
             data (dict): Dataset configuration dictionary.
-            task (str): Task type, one of 'detect', 'segment', 'pose', or 'obb'.
+            task (str): Task type, including 'detect-intensity' and 'segment-intensity'.
             *args (Any): Additional positional arguments for the parent class.
             **kwargs (Any): Additional keyword arguments for the parent class.
 
         Raises:
             ValueError: If task is 'pose' and data['kpt_shape'] is missing or invalid.
         """
-        self.use_segments = task == "segment"
+        self.task = task
+        self.use_segments = "segment" in task
         self.use_keypoints = task == "pose"
         self.use_obb = task == "obb"
+        self.use_intensity = "intensity" in task
         self.data = data
+        if self.use_intensity:
+            try:
+                ni = data.get("ni")
+                if isinstance(ni, bool):
+                    raise ValueError
+                ni = float(ni)
+                if not ni.is_integer() or ni <= 0:
+                    raise ValueError
+                self.num_intensities = int(ni)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError("Intensity datasets require a positive integer 'ni' in data.yaml.") from None
+            intensity_mask = data.get("intensity_mask")
+            if intensity_mask is None:
+                raise ValueError("Intensity datasets require 'intensity_mask' in data.yaml.")
+            intensity_mask = np.asarray(intensity_mask)
+            expected_shape = (len(data["names"]), self.num_intensities)
+            if intensity_mask.shape != expected_shape or not np.isin(intensity_mask, (0, 1, False, True)).all():
+                raise ValueError(f"Intensity datasets require a boolean intensity_mask of shape {expected_shape}.")
+            self.intensity_mask = intensity_mask.astype(bool)
+            if not self.intensity_mask.any(axis=1).all():
+                raise ValueError("Every defect class must allow at least one intensity level.")
         nkpt, ndim = self.data.get("kpt_shape", (0, 0))
         if self.use_keypoints and (nkpt <= 0 or ndim not in {2, 3}):  # checked before the label cache is consulted
             raise ValueError(
@@ -195,7 +219,15 @@ class YOLODataset(BaseDataset):
         """
         # add_polygon_background() class is not a label class, so segment and semantic share one cache
         nc = self.data.get("bg_class_idx") or len(self.data["names"])
-        scan_args = (self.use_keypoints, nc, self.data.get("kpt_shape"), self.single_cls)
+        scan_args = (
+            self.use_keypoints,
+            nc,
+            self.data.get("kpt_shape"),
+            self.single_cls,
+            self.use_intensity,
+            self.num_intensities if self.use_intensity else None,
+            self.intensity_mask.tolist() if self.use_intensity else None,
+        )
         return get_hash(self.label_files + self.im_files + [str(scan_args)])
 
     def scan_summary(self, nf: int, nm: int, ne: int, nc: int) -> str:
@@ -228,6 +260,9 @@ class YOLODataset(BaseDataset):
             repeat(nkpt),
             repeat(ndim),
             repeat(self.single_cls),
+            repeat(self.use_intensity),
+            repeat(self.num_intensities if self.use_intensity else 0),
+            repeat(self.intensity_mask if self.use_intensity else None),
         )
 
     def result_to_label(self, result: list) -> tuple[dict | None, int, int, int, int, str]:
@@ -245,11 +280,12 @@ class YOLODataset(BaseDataset):
                 "im_file": im_file,
                 "shape": shape,
                 "cls": lb[:, 0:1],  # n, 1
-                "bboxes": lb[:, 1:],  # n, 4
+                "bboxes": lb[:, 1:5],  # n, 4
                 "segments": segments,
                 "keypoints": keypoint,
                 "normalized": True,
                 "bbox_format": "xywh",
+                **({"intensities": lb[:, 5:6]} if self.use_intensity else {}),
             }
             if im_file
             else None
@@ -438,6 +474,8 @@ class YOLODataset(BaseDataset):
             bounds.convert_bbox("xyxy")
             keep = ((bounds.bboxes[:, 2:] > (x1, y1)) & (bounds.bboxes[:, :2] < (x2, y2))).all(1)
             bboxes, label["cls"] = bboxes[keep], label["cls"][keep]
+            if "intensities" in label:
+                label["intensities"] = label["intensities"][keep]
             if len(segments):
                 segments = [segments[i] for i in np.flatnonzero(keep)]
             if keypoints is not None:
@@ -458,6 +496,8 @@ class YOLODataset(BaseDataset):
             instances.denormalize(w, h)
             keep = instances.crop(label["tile"], preserve_obb=self.use_obb)
             label["cls"], instances = label["cls"][keep], instances[keep]
+            if "intensities" in label:
+                label["intensities"] = label["intensities"][keep]
             h, w = label["ori_shape"]
             instances.normalize(w, h)
         label["instances"] = instances
@@ -483,7 +523,7 @@ class YOLODataset(BaseDataset):
                 value = torch.stack(value, 0)
             elif k == "visuals":
                 value = torch.nn.utils.rnn.pad_sequence(value, batch_first=True)
-            if k in {"masks", "keypoints", "bboxes", "cls", "segments", "obb"}:
+            if k in {"masks", "keypoints", "bboxes", "cls", "segments", "obb", "intensities"}:
                 value = torch.cat(value, 0)
             new_batch[k] = value
         if "batch_idx" in new_batch:
@@ -491,6 +531,8 @@ class YOLODataset(BaseDataset):
             for i in range(len(new_batch["batch_idx"])):
                 new_batch["batch_idx"][i] += i  # add target image index for build_targets()
             new_batch["batch_idx"] = torch.cat(new_batch["batch_idx"], 0)
+        if "intensities" in new_batch:
+            new_batch["intensity"] = new_batch.pop("intensities")
         return new_batch
 
 

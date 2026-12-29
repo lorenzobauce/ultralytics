@@ -214,7 +214,7 @@ class Results(SimpleClass, DataExportMixin):
     Attributes:
         orig_img (np.ndarray): The original image as a numpy array.
         orig_shape (tuple[int, int]): Original image shape in (height, width) format.
-        boxes (Boxes | None): Detected bounding boxes.
+        boxes (Boxes | None): Detected bounding boxes, optionally with intensity predictions.
         masks (Masks | None): Segmentation masks.
         probs (Probs | None): Classification probabilities.
         keypoints (Keypoints | None): Detected keypoints.
@@ -260,7 +260,7 @@ class Results(SimpleClass, DataExportMixin):
         orig_img: np.ndarray,
         path: str,
         names: dict[int, str],
-        boxes: torch.Tensor | None = None,
+        boxes: torch.Tensor | np.ndarray | Boxes | None = None,
         masks: torch.Tensor | None = None,
         probs: torch.Tensor | None = None,
         keypoints: torch.Tensor | None = None,
@@ -276,7 +276,7 @@ class Results(SimpleClass, DataExportMixin):
             orig_img (np.ndarray): The original image as a numpy array.
             path (str): The path to the image file.
             names (dict): A dictionary of class names.
-            boxes (torch.Tensor | None): A 2D tensor of bounding box coordinates for each detection.
+            boxes (torch.Tensor | np.ndarray | Boxes | None): Bounding box predictions.
             masks (torch.Tensor | None): A 3D tensor of detection masks, where each mask is a binary image.
             probs (torch.Tensor | None): A 1D tensor of probabilities of each class for classification task.
             keypoints (torch.Tensor | None): A 3D tensor of keypoints for each detection with shape (N, K, 2) or (N, K,
@@ -296,7 +296,10 @@ class Results(SimpleClass, DataExportMixin):
         """
         self.orig_img = orig_img
         self.orig_shape = orig_img.shape[:2]
-        self.boxes = Boxes(boxes, self.orig_shape) if boxes is not None else None  # native size boxes
+        if isinstance(boxes, Boxes):
+            self.boxes = boxes
+        else:
+            self.boxes = Boxes(boxes, self.orig_shape) if boxes is not None else None
         self.masks = Masks(masks, self.orig_shape) if masks is not None else None  # native size or imgsz masks
         self.probs = Probs(probs) if probs is not None else None
         self.keypoints = Keypoints(keypoints, self.orig_shape) if keypoints is not None else None
@@ -460,7 +463,15 @@ class Results(SimpleClass, DataExportMixin):
             v = getattr(self, k)
             if v is None:
                 continue
-            setattr(r, k, getattr(v, fn)(*args, **kwargs))
+            if isinstance(v, np.ndarray):
+                if fn == "cpu":
+                    setattr(r, k, v)
+                elif fn == "numpy":
+                    setattr(r, k, v.copy())
+                else:
+                    setattr(r, k, getattr(torch.as_tensor(v), fn)(*args, **kwargs))
+            else:
+                setattr(r, k, getattr(v, fn)(*args, **kwargs))
         return r
 
     def cpu(self):
@@ -604,6 +615,15 @@ class Results(SimpleClass, DataExportMixin):
         pred_boxes, show_boxes = self.obb if is_obb else self.boxes, boxes
         pred_masks, show_masks = self.masks, masks
         pred_probs, show_probs = self.probs, probs
+        intensity = getattr(pred_boxes, "int", None)
+        int_prob = getattr(pred_boxes, "int_prob", None)
+        if intensity is not None or int_prob is not None:
+            if intensity is None or int_prob is None:
+                raise ValueError("Intensity levels and probabilities must both be provided with detection boxes.")
+            intensity = torch.as_tensor(intensity).detach().cpu().view(-1)
+            int_prob = torch.as_tensor(int_prob).detach().cpu().view(-1)
+            if intensity.numel() != len(pred_boxes) or int_prob.numel() != len(pred_boxes):
+                raise ValueError("Intensity levels and probabilities must be aligned with the detection boxes.")
         if pred_boxes is not None and (show_boxes or (pred_masks and show_masks)):
             pred_boxes = pred_boxes.cpu()  # one host transfer avoids per-box GPU syncs in the color and label loops
         annotator = Annotator(
@@ -650,6 +670,7 @@ class Results(SimpleClass, DataExportMixin):
             for i, box in enumerate(coords):
                 c, d_conf, id = int(classes[i]), confs[i], int(ids[i]) if ids is not None else None
                 name = ("" if id is None else f"id:{id} ") + names[c]
+                name += f" {intensity[len(pred_boxes) - i - 1]:.0f}" if intensity is not None else ""
                 label = (f"{name} {d_conf:.2f}" if conf else name) if labels else (f"{d_conf:.2f}" if conf else None)
                 color = colors(c, True, self.colors) if color_mode == "class" else colors(i if id is None else id, True)
                 annotator.box_label(box, label, color=color)
@@ -991,6 +1012,10 @@ class Results(SimpleClass, DataExportMixin):
         data = data.cpu()  # one host transfer, then Python lists so the loop below builds no per-row objects
         coords = (data.xyxyxyxy if is_obb else data.xyxy).reshape(len(data), -1, 2).tolist()
         classes, confs = data.cls.tolist(), data.conf.tolist()
+        intensities = getattr(data, "int", None)
+        intensity_probs = getattr(data, "int_prob", None)
+        intensities = intensities.tolist() if intensities is not None else None
+        intensity_probs = intensity_probs.tolist() if intensity_probs is not None else None
         ids = data.id.tolist() if data.is_track else None
         kpts = self.keypoints
         if kpts is not None:
@@ -1005,6 +1030,9 @@ class Results(SimpleClass, DataExportMixin):
             result = {"name": self.names[class_id], "class": class_id, "confidence": conf, "box": xy}
             if ids is not None:
                 result["track_id"] = int(ids[i])  # track ID
+            if intensities is not None:
+                result["int"] = int(intensities[i])
+                result["int_prob"] = round(intensity_probs[i], decimals)
             if self.masks:
                 result["segments"] = {
                     "x": (self.masks.xy[i][:, 0] / w).astype(float).round(decimals).tolist(),
@@ -1041,6 +1069,8 @@ class Boxes(BaseTensor):
         xywh (torch.Tensor | np.ndarray): Boxes in [x, y, width, height] format.
         xyxyn (torch.Tensor | np.ndarray): Normalized [x1, y1, x2, y2] boxes relative to orig_shape.
         xywhn (torch.Tensor | np.ndarray): Normalized [x, y, width, height] boxes relative to orig_shape.
+        int (torch.Tensor | np.ndarray | None): Per-box one-based intensity predictions.
+        int_prob (torch.Tensor | np.ndarray | None): Per-box intensity classification probabilities.
 
     Methods:
         cpu: Return a copy of the object with all tensors on CPU memory.
@@ -1059,7 +1089,13 @@ class Boxes(BaseTensor):
         >>> print(boxes.xywhn)
     """
 
-    def __init__(self, boxes: torch.Tensor | np.ndarray, orig_shape: tuple[int, int]) -> None:
+    def __init__(
+        self,
+        boxes: torch.Tensor | np.ndarray,
+        orig_shape: tuple[int, int],
+        int: torch.Tensor | np.ndarray | None = None,
+        int_prob: torch.Tensor | np.ndarray | None = None,
+    ) -> None:
         """Initialize the Boxes class with detection box data and the original image shape.
 
         This class manages detection boxes, providing easy access and manipulation of box coordinates, confidence
@@ -1070,6 +1106,8 @@ class Boxes(BaseTensor):
             boxes (torch.Tensor | np.ndarray): A tensor or numpy array with detection boxes of shape (num_boxes, 6) or
                 (num_boxes, 7). Columns should contain [x1, y1, x2, y2, (optional) track_id, confidence, class].
             orig_shape (tuple[int, int]): The original image shape as (height, width). Used for normalization.
+            int (torch.Tensor | np.ndarray | None): One-based intensity predictions, one per box.
+            int_prob (torch.Tensor | np.ndarray | None): Intensity classification probabilities, one per box.
         """
         if boxes.ndim == 1:
             boxes = boxes[None, :]
@@ -1078,6 +1116,75 @@ class Boxes(BaseTensor):
         super().__init__(boxes, orig_shape)
         self.is_track = n == 7
         self.orig_shape = orig_shape
+        if (int is None) != (int_prob is None):
+            raise ValueError("Intensity predictions and probabilities must be provided together.")
+        for name, values in (("int", int), ("int_prob", int_prob)):
+            if values is not None:
+                if not isinstance(values, (torch.Tensor, np.ndarray)):
+                    raise TypeError(f"{name} must be a torch.Tensor or numpy.ndarray.")
+                if values.ndim != 1 or len(values) != len(boxes):
+                    raise ValueError(f"{name} must be a 1D value per box.")
+        self.int = int
+        self.int_prob = int_prob
+
+    def __getitem__(self, idx):
+        """Return selected boxes and aligned intensity predictions."""
+
+        def select(values):
+            if values is None:
+                return None
+            selected = values[idx]
+            return selected[None] if selected.ndim == 0 else selected
+
+        return self.__class__(
+            self.data[idx],
+            self.orig_shape,
+            int=select(self.int),
+            int_prob=select(self.int_prob),
+        )
+
+    def _apply(self, fn: str, *args, **kwargs):
+        """Apply tensor conversions to boxes and aligned intensity predictions."""
+        if fn in {"cpu", "numpy"} and isinstance(self.data, np.ndarray) and all(
+            values is None or isinstance(values, np.ndarray) for values in (self.int, self.int_prob)
+        ):
+            return self
+
+        def apply(values):
+            if values is None:
+                return None
+            if isinstance(values, np.ndarray):
+                if fn == "cpu":
+                    return values
+                if fn == "numpy":
+                    return values.copy()
+                values = torch.as_tensor(values)
+            if fn == "numpy":
+                return values.numpy()
+            return getattr(values, fn)(*args, **kwargs)
+
+        return self.__class__(
+            apply(self.data),
+            self.orig_shape,
+            int=apply(self.int),
+            int_prob=apply(self.int_prob),
+        )
+
+    def cpu(self):
+        """Return boxes and intensity predictions on CPU."""
+        return self._apply("cpu")
+
+    def numpy(self):
+        """Return boxes and intensity predictions as NumPy arrays."""
+        return self._apply("numpy")
+
+    def cuda(self):
+        """Return boxes and intensity predictions on CUDA."""
+        return self._apply("cuda")
+
+    def to(self, *args, **kwargs):
+        """Return boxes and intensity predictions converted with ``Tensor.to``."""
+        return self._apply("to", *args, **kwargs)
 
     @property
     def xyxy(self) -> torch.Tensor | np.ndarray:

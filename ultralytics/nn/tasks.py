@@ -50,6 +50,7 @@ from ultralytics.nn.modules import (
     ConvTranspose,
     Depth,
     Detect,
+    DetectIntensity,
     DWConv,
     DWConvTranspose2d,
     Focus,
@@ -71,6 +72,7 @@ from ultralytics.nn.modules import (
     SCDown,
     Segment,
     Segment26,
+    SegmentIntensity,
     SemanticSegment,
     TorchVision,
     WorldDetect,
@@ -488,7 +490,7 @@ class BaseModel(torch.nn.Module):
         raise NotImplementedError("compute_loss() needs to be implemented by task heads")
 
 
-def _initialize_yolo_model(model, cfg, ch, nc, verbose):
+def _initialize_yolo_model(model, cfg, ch, nc, verbose, ni=None):
     """Initialize common YOLO model attributes from a YAML config."""
     model.yaml = cfg if isinstance(cfg, dict) else yaml_model_load(cfg)  # cfg dict
     if model.yaml["backbone"][0][2] == "Silence":
@@ -502,6 +504,9 @@ def _initialize_yolo_model(model, cfg, ch, nc, verbose):
     if nc and nc != model.yaml["nc"]:
         LOGGER.info(f"Overriding model.yaml nc={model.yaml['nc']} with nc={nc}")
         model.yaml["nc"] = nc  # override YAML value
+    if ni is not None and ni != model.yaml.get("ni"):
+        LOGGER.info(f"Overriding model.yaml ni={model.yaml.get('ni')} with ni={ni}")
+        model.yaml["ni"] = ni  # override YAML value for intensity-aware heads
     model.model, model.save = parse_model(deepcopy(model.yaml), ch=ch, verbose=verbose)  # model, savelist
     model.names = {i: f"{i}" for i in range(model.yaml["nc"])}  # default names dict
     model.inplace = model.yaml.get("inplace", True)
@@ -535,7 +540,7 @@ class DetectionModel(BaseModel):
         >>> results = model.predict(image_tensor)
     """
 
-    def __init__(self, cfg="yolo26n.yaml", ch=3, nc=None, verbose=True):
+    def __init__(self, cfg="yolo26n.yaml", ch=3, nc=None, verbose=True, ni=None):
         """Initialize the YOLO detection model with the given config and parameters.
 
         Args:
@@ -543,9 +548,10 @@ class DetectionModel(BaseModel):
             ch (int): Number of input channels.
             nc (int, optional): Number of classes.
             verbose (bool): Whether to display model information.
+            ni (int, optional): Number of intensity levels for intensity-aware heads.
         """
         super().__init__()
-        _initialize_yolo_model(self, cfg, ch, nc, verbose)
+        _initialize_yolo_model(self, cfg, ch, nc, verbose, ni)
 
         # Build strides
         m = self.model[-1]  # Detect()
@@ -718,7 +724,7 @@ class SegmentationModel(DetectionModel):
         >>> results = model.predict(image_tensor)
     """
 
-    def __init__(self, cfg="yolo26n-seg.yaml", ch=3, nc=None, verbose=True):
+    def __init__(self, cfg="yolo26n-seg.yaml", ch=3, nc=None, verbose=True, ni=None):
         """Initialize Ultralytics YOLO segmentation model with given config and parameters.
 
         Args:
@@ -726,13 +732,108 @@ class SegmentationModel(DetectionModel):
             ch (int): Number of input channels.
             nc (int, optional): Number of classes.
             verbose (bool): Whether to display model information.
+            ni (int, optional): Number of intensity levels for intensity-aware heads.
         """
-        super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose)
+        super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose, ni=ni)
 
     def init_criterion(self):
         """Initialize the loss criterion for the SegmentationModel."""
         loss = SegmentLoss26 if isinstance(self.model[-1], Segment26) else v8SegmentationLoss
         return E2ELoss(self, loss) if getattr(self.model[-1], "one2one_cv2", None) is not None else loss(self)
+
+
+class DetectionIntensityModel(DetectionModel):
+    """YOLO model for object detection with per-instance intensity classification.
+
+    This model extends :class:`DetectionModel` with an intensity prediction for each detected object.
+
+    Attributes:
+        nc (int): Number of classes for detection.
+        ni (int): Maximum number of intensity levels predicted by the detection head.
+
+    Methods:
+        __init__: Initialize the intensity-aware detection model.
+        init_criterion: Initialize the detection and intensity loss.
+
+    Examples:
+        Initialize a detection model with intensity prediction
+        >>> model = DetectionIntensityModel("yolo26n-det-int.yaml", ch=3, nc=80, ni=10)
+        >>> results = model.predict(image_tensor)
+    """
+
+    def __init__(self, cfg="yolo26-det-int.yaml", ch=3, nc=None, ni=None, verbose=True):
+        """Initialize YOLO detection model and validate its intensity-level configuration.
+
+        Args:
+            cfg (str | dict): Model configuration file path or dictionary.
+            ch (int): Number of input channels.
+            nc (int, optional): Number of classes.
+            ni (int, optional): Maximum number of intensity levels predicted by the detection head.
+            verbose (bool): Whether to display model information.
+        """
+        super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose, ni=ni)
+        if not isinstance(self.model[-1], DetectIntensity):
+            raise TypeError("DetectionIntensityModel requires a DetectIntensity output head.")
+        self.ni = self.model[-1].ni
+        if ni is not None and ni != self.ni:
+            raise ValueError(f"Dataset ni={ni} does not match model ni={self.ni}.")
+
+    def init_criterion(self):
+        """Initialize the detection and intensity loss criterion."""
+        from ultralytics.utils.loss import v8DetectionIntensityLoss
+
+        return (
+            E2ELoss(self, v8DetectionIntensityLoss)
+            if getattr(self.model[-1], "one2one_cv2", None) is not None
+            else v8DetectionIntensityLoss(self)
+        )
+
+
+class SegmentationIntensityModel(SegmentationModel):
+    """YOLO model for instance segmentation with per-instance intensity classification.
+
+    This model extends SegmentationModel with an intensity prediction for each detected object.
+
+    Attributes:
+        nc (int): Number of classes for detection.
+        ni (int): Maximum number of intensity levels predicted by the segmentation head.
+
+    Methods:
+        __init__: Initialize YOLO intensity-aware segmentation model.
+        init_criterion: Initialize the segmentation and intensity loss.
+
+    Examples:
+        Initialize a segmentation model with intensity prediction
+        >>> model = SegmentationIntensityModel("yolo26n-seg-int.yaml", ch=3, nc=80, ni=10)
+        >>> results = model.predict(image_tensor)
+    """
+
+    def __init__(self, cfg="yolo26-seg-int.yaml", ch=3, nc=None, ni=None, verbose=True):
+        """Initialize the segmentation model and validate its intensity-level configuration.
+
+        Args:
+            cfg (str | dict): Model configuration file path or dictionary.
+            ch (int): Number of input channels.
+            nc (int, optional): Number of classes.
+            ni (int, optional): Maximum number of intensity levels predicted by the segmentation head.
+            verbose (bool): Whether to display model information.
+        """
+        super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose, ni=ni)
+        if not isinstance(self.model[-1], SegmentIntensity):
+            raise TypeError("SegmentationIntensityModel requires a SegmentIntensity output head.")
+        self.ni = self.model[-1].ni
+        if ni is not None and ni != self.ni:
+            raise ValueError(f"Dataset ni={ni} does not match model ni={self.ni}.")
+
+    def init_criterion(self):
+        """Initialize the segmentation and intensity loss criterion."""
+        from ultralytics.utils.loss import v8SegmentationIntensityLoss
+
+        return (
+            E2ELoss(self, v8SegmentationIntensityLoss)
+            if getattr(self.model[-1], "one2one_cv2", None) is not None
+            else v8SegmentationIntensityLoss(self)
+        )
 
 
 class SemanticSegmentationModel(BaseModel):
@@ -1976,6 +2077,7 @@ def parse_model(d, ch, verbose=True):
     legacy = True  # backward compatibility for v3/v5/v8/v9 models
     max_channels = float("inf")
     nc, act, scales, end2end = (d.get(x) for x in ("nc", "activation", "scales", "end2end"))
+    ni = d.get("ni")
     reg_max = d.get("reg_max", 16)
     depth, width, kpt_shape = (d.get(x, 1.0) for x in ("depth_multiple", "width_multiple", "kpt_shape"))
     scale = d.get("scale")
@@ -2117,10 +2219,12 @@ def parse_model(d, ch, verbose=True):
             elif m in frozenset(
                 {
                     Detect,
+                    DetectIntensity,
                     WorldDetect,
                     YOLOEDetect,
                     Segment,
                     Segment26,
+                    SegmentIntensity,
                     YOLOESegment,
                     YOLOESegment26,
                     Pose,
@@ -2130,7 +2234,7 @@ def parse_model(d, ch, verbose=True):
                 }
             ):
                 args.extend([reg_max, end2end, [ch[x] for x in f]])
-                if m is Segment or m is YOLOESegment or m is Segment26 or m is YOLOESegment26:
+                if m in {Segment, Segment26, SegmentIntensity, YOLOESegment, YOLOESegment26}:
                     args[2] = make_divisible(min(args[2], max_channels) * width, 8)
                 if m is not WorldDetect:
                     Detect.legacy = legacy
@@ -2224,12 +2328,16 @@ def guess_model_task(model):
         model (torch.nn.Module | dict | str | Path): PyTorch model, model configuration dict, or model file path.
 
     Returns:
-        (str): Task of the model ('detect', 'segment', 'semantic', 'depth', 'classify', 'pose', 'obb').
+        (str): Task of the model, including custom 'detect-intensity' and 'segment-intensity' tasks.
     """
 
     def cfg2task(cfg):
         """Guess from YAML dictionary."""
         m = cfg["head"][-1][-2].lower()  # output module name
+        if "detect" in m and ("intensity" in m or "severity" in m):
+            return "detect-intensity"
+        if "segment" in m and ("intensity" in m or "severity" in m):
+            return "segment-intensity"
         if m in {"classify", "classifier", "cls", "fc"}:
             return "classify"
         if "detect" in m or "rtdetr" in m:
@@ -2262,6 +2370,10 @@ def guess_model_task(model):
         for m in model.modules():
             if isinstance(m, SemanticSegment):
                 return "semantic"
+            elif isinstance(m, SegmentIntensity):
+                return "segment-intensity"
+            elif isinstance(m, DetectIntensity):
+                return "detect-intensity"
             elif isinstance(m, (Segment, YOLOESegment)):
                 return "segment"
             elif isinstance(m, Classify):
@@ -2283,21 +2395,27 @@ def guess_model_task(model):
 
         # Guess from model filename
         model = Path(model)
-        if "-sem" in model.stem or "semantic" in model.parts:
+        stem = model.stem.lower()
+        parts = {part.lower() for part in model.parts}
+        if "-seg-int" in stem or "-si" in stem or "segment-intensity" in parts:
+            return "segment-intensity"
+        elif "-det-int" in stem or "-di" in stem or "detect-intensity" in parts:
+            return "detect-intensity"
+        elif "-sem" in stem or "semantic" in parts:
             return "semantic"
-        elif "-seg" in model.stem or "segment" in model.parts:
+        elif "-seg" in stem or "segment" in parts:
             return "segment"
-        elif "-cls" in model.stem or "classify" in model.parts:
+        elif "-cls" in stem or "classify" in parts:
             return "classify"
-        elif "-pose" in model.stem or "pose" in model.parts:
+        elif "-pose" in stem or "pose" in parts:
             return "pose"
-        elif "-obb" in model.stem or "obb" in model.parts:
+        elif "-obb" in stem or "obb" in parts:
             return "obb"
-        elif "-depth" in model.stem or "depth" in model.parts:
+        elif "-depth" in stem or "depth" in parts:
             return "depth"
-        elif "-ocr" in model.stem:
+        elif "-ocr" in stem:
             return "ocr"
-        elif "detect" in model.parts:
+        elif "detect" in parts:
             return "detect"
 
     # Unable to determine task from model

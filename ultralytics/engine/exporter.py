@@ -1150,6 +1150,8 @@ class Exporter:
             "channels": model.yaml.get("channels", 3),
             "end2end": getattr(model, "end2end", False),
         }  # model metadata
+        if hasattr(model.model[-1], "ni"):
+            self.metadata["intensities"] = int(model.model[-1].ni)
         if getattr(model, "colors", None):
             self.metadata["colors"] = model.colors  # class colors, see `ultralytics.utils.plotting.Colors`
         if self.dla is not None:
@@ -1322,7 +1324,7 @@ class Exporter:
 
         f = str(self.file.with_suffix(".onnx"))
         n = self.args.embed or 0  # Detect feature maps follow the head outputs
-        output_names = [f"output{i}" for i in range((self.model.task == "segment") + 1 + n)]
+        output_names = [f"output{i}" for i in range(int(isinstance(self.model, SegmentationModel)) + 1 + n)]
         dynamic = self.args.dynamic
         if dynamic:
             dynamic = {"images": {0: "batch", 2: "height", 3: "width"}}  # shape(1,3,640,640)

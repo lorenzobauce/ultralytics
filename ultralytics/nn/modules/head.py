@@ -26,12 +26,14 @@ __all__ = (
     "Classify",
     "Depth",
     "Detect",
+    "DetectIntensity",
     "LRPCHead",
     "Pose",
     "Pose26",
     "RTDETRDecoder",
     "Segment",
     "Segment26",
+    "SegmentIntensity",
     "SemanticSegment",
     "WorldDetect",
     "YOLOEDetect",
@@ -900,6 +902,232 @@ class Classify(nn.Module):
             return x
         y = x.sigmoid() if self.multi_label else x.softmax(1)  # get final output
         return y if self.export else (y, x)
+
+
+class DetectIntensity(Detect):
+    """YOLO detection head with per-class intensity classification.
+
+    This class includes an intensity branch that predicts [number of classes] x [intensity levels] logits per anchor.
+    Slot `k` corresponds to level `k + 1` for every class, thus levels are never renumbered.
+    Levels not allowed for a class are masked out using the `int_mask` buffer.
+
+    Attributes:
+        ni (int): Maximum number of intensity levels.
+        int_mask (torch.Tensor): Boolean mask of shape (nc, ni) with the allowed levels per class.
+        cv4 (nn.ModuleList): Convolution layers for intensity prediction.
+
+    Methods:
+        forward_head: Concatenate and return predicted bounding boxes, class probabilities, and intensity logits.
+
+    Examples:
+        Create a DetectIntensity head
+        >>> detect_intensity = DetectIntensity(nc=80, ni=10, ch=(256, 512, 1024))
+        >>> x = [torch.randn(1, 256, 80, 80), torch.randn(1, 512, 40, 40), torch.randn(1, 1024, 20, 20)]
+        >>> outputs = detect_intensity(x)
+    """
+
+    def __init__(self, nc: int = 80, ni: int = 10, reg_max=16, end2end=False, ch: tuple = ()):
+        """Initialize DetectIntensity with `nc` classes, `ni` intensity levels and layer channels `ch`.
+
+        Args:
+            nc (int): Number of classes.
+            ni (int): Maximum number of intensity levels.
+            reg_max (int): Maximum number of DFL channels.
+            end2end (bool): Whether to use end-to-end NMS-free detection.
+            ch (tuple): Tuple of channel sizes from backbone feature maps.
+        """
+        super().__init__(nc, reg_max, end2end, ch)
+        self.ni = ni
+        self.register_buffer("int_mask", torch.ones(nc, ni, dtype=torch.bool))  # overwritten from data.yaml
+
+        c4 = max(ch[0] // 4, min(nc * ni, 100))
+        self.cv4 = nn.ModuleList(nn.Sequential(Conv(x, c4, 3), Conv(c4, c4, 3), nn.Conv2d(c4, nc * ni, 1)) for x in ch)
+        if end2end:
+            self.one2one_cv4 = copy.deepcopy(self.cv4)
+
+    @property
+    def one2many(self):
+        """Returns the one-to-many head components."""
+        return dict(box_head=self.cv2, cls_head=self.cv3, int_head=self.cv4)
+
+    @property
+    def one2one(self):
+        """Returns the one-to-one head components."""
+        return dict(box_head=self.one2one_cv2, cls_head=self.one2one_cv3, int_head=self.one2one_cv4)
+
+    def _inference(self, x: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Decode predicted bounding boxes and class probabilities, concatenated with intensity probabilities."""
+        preds = super()._inference(x)
+        bs, _, anchors = x["int"].shape
+        intensity = x["int"].view(bs, self.nc, self.ni, anchors)
+        intensity = intensity.masked_fill(~self.int_mask[None, :, :, None], float("-inf")).softmax(dim=2)
+        return torch.cat((preds, intensity.flatten(1, 2)), dim=1)
+
+    def forward_head(
+        self, x: list[torch.Tensor], box_head: torch.nn.Module, cls_head: torch.nn.Module, int_head: torch.nn.Module
+    ) -> dict[str, torch.Tensor]:
+        """Concatenate predicted boxes, class scores, and intensity logits."""
+        preds = super().forward_head(x, box_head, cls_head)
+        if int_head is not None:
+            bs = x[0].shape[0]
+            preds["int"] = torch.cat([int_head[i](x[i]).view(bs, self.nc * self.ni, -1) for i in range(self.nl)], dim=-1)
+        return preds
+
+    def postprocess(self, preds: torch.Tensor) -> torch.Tensor:
+        """Post-process YOLO model predictions.
+
+        Args:
+            preds (torch.Tensor): Raw predictions with shape (batch_size, num_anchors, 4 + nc + nc * ni) with
+                last dimension format [x1, y1, x2, y2, class_probs, intensity_probs].
+
+        Returns:
+            torch.Tensor: Processed predictions with shape (batch_size, num_selected_anchors, 8), ordered as
+                [x1, y1, x2, y2, max_class_prob, class_index, intensity_level, intensity_prob].
+        """
+        boxes, scores, intensity = preds.split((4, self.nc, self.nc * self.ni), dim=-1)
+        scores, conf, idx = self.get_topk_index(scores, self.max_det)
+        boxes = self._gather(boxes, idx)
+        batch_size, num_anchors = preds.shape[:2]
+        intensity = intensity.view(batch_size, num_anchors, self.nc, self.ni)
+        intensity = intensity.gather(dim=1, index=idx[..., None, None].expand(-1, -1, self.nc, self.ni))
+        intensity = intensity.gather(dim=2, index=conf.long()[..., None].expand(-1, -1, 1, self.ni)).squeeze(2)
+        int_prob, int_level = intensity.max(dim=-1, keepdim=True)
+        return torch.cat((boxes, scores, conf, int_level + 1, int_prob), dim=-1)
+
+    def fuse(self) -> None:
+        """Remove the one-to-many heads for inference optimization."""
+        self.cv2 = self.cv3 = self.cv4 = None
+
+
+class SegmentIntensity(Detect):
+    """YOLO Segment head for segmentation models with per-class intensity classification.
+
+    This head predicts detection boxes, instance mask coefficients, and per-class intensity logits for each anchor.
+    Intensity levels disallowed for a class are masked before the probabilities are returned.
+
+    Attributes:
+        nm (int): Number of masks.
+        npr (int): Number of protos.
+        proto (Proto): Prototype generation module.
+        ni (int): Maximum number of intensity levels.
+        int_mask (torch.Tensor): Boolean mask of allowed intensity levels with shape (nc, ni).
+        cv4 (nn.ModuleList): Convolution layers for mask coefficients.
+        cv5 (nn.ModuleList): Convolution layers for intensity logits.
+
+    Methods:
+        forward: Return detection, mask, intensity, and prototype outputs.
+
+    Examples:
+        Create a segmentation-intensity head
+        >>> segment_intensity = SegmentIntensity(nc=80, nm=32, npr=256, ni=10, ch=(256, 512, 1024))
+        >>> x = [torch.randn(1, 256, 80, 80), torch.randn(1, 512, 40, 40), torch.randn(1, 1024, 20, 20)]
+        >>> outputs = segment_intensity(x)
+    """
+
+    def __init__(self, nc: int = 80, nm: int = 32, npr: int = 256, ni: int = 10, reg_max=16, end2end=False, ch: tuple = ()):
+        """Initialize the segmentation and intensity prediction branches.
+
+        Args:
+            nc (int): Number of classes.
+            nm (int): Number of masks.
+            npr (int): Number of protos.
+            ni (int): Maximum number of intensity levels.
+            reg_max (int): Maximum number of DFL channels.
+            end2end (bool): Whether to use end-to-end NMS-free detection.
+            ch (tuple): Tuple of channel sizes from backbone feature maps.
+        """
+        super().__init__(nc, reg_max, end2end, ch)
+        self.nm = nm  # number of masks
+        self.npr = npr  # number of protos
+        self.ni = ni  # maximum number of intensity levels
+        self.proto = Proto(ch[0], self.npr, self.nm)  # protos
+        self.register_buffer("int_mask", torch.ones(nc, ni, dtype=torch.bool))  # overwritten from data.yaml
+
+        c4 = max(ch[0] // 4, self.nm)  # mask coefficients
+        self.cv4 = nn.ModuleList(nn.Sequential(Conv(x, c4, 3), Conv(c4, c4, 3), nn.Conv2d(c4, self.nm, 1)) for x in ch)
+
+        c5 = max(ch[0] // 4, min(nc * ni, 100))  # intensity logits
+        self.cv5 = nn.ModuleList(nn.Sequential(Conv(x, c5, 3), Conv(c5, c5, 3), nn.Conv2d(c5, nc * ni, 1)) for x in ch)
+        if end2end:
+            self.one2one_cv4 = copy.deepcopy(self.cv4)
+            self.one2one_cv5 = copy.deepcopy(self.cv5)
+
+    @property
+    def one2many(self):
+        """Returns the one-to-many head components."""
+        return dict(box_head=self.cv2, cls_head=self.cv3, mask_head=self.cv4, int_head=self.cv5)
+
+    @property
+    def one2one(self):
+        """Returns the one-to-one head components."""
+        return dict(box_head=self.one2one_cv2, cls_head=self.one2one_cv3, mask_head=self.one2one_cv4, int_head=self.one2one_cv5)
+
+    def forward(self, x: list[torch.Tensor]) -> tuple | list[torch.Tensor] | dict[str, torch.Tensor]:
+        """Return detection, mask, intensity, and prototype outputs."""
+        outputs = super().forward(x)
+        preds = outputs[1] if isinstance(outputs, tuple) else outputs
+        proto = self.proto(x[0])  # mask protos
+        if isinstance(preds, dict):  # training and validating during training
+            if "one2one" in preds:
+                preds["one2many"]["proto"] = proto
+                preds["one2one"]["proto"] = proto.detach()
+            else:
+                preds["proto"] = proto
+        if self.training:
+            return preds
+        return (outputs, proto) if self.export else ((outputs[0], proto), preds)
+
+    def _inference(self, x: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Decode boxes and class probabilities, then append intensity probabilities and mask coefficients."""
+        preds = super()._inference(x)
+        batch_size, _, num_anchors = x["int"].shape
+        intensity = x["int"].view(batch_size, self.nc, self.ni, num_anchors)
+        intensity = intensity.masked_fill(~self.int_mask[None, :, :, None], float("-inf")).softmax(dim=2)
+        return torch.cat((preds, intensity.flatten(1, 2), x["mask_coefficient"]), dim=1)
+
+    def forward_head(
+        self, x: list[torch.Tensor], box_head: torch.nn.Module, cls_head: torch.nn.Module, mask_head: torch.nn.Module, int_head: torch.nn.Module
+    ) -> dict[str, torch.Tensor]:
+        """Concatenate predicted boxes, class scores, mask coefficients, and intensity logits."""
+        preds = super().forward_head(x, box_head, cls_head)
+        if mask_head is not None:
+            bs = x[0].shape[0]  # batch size
+            preds["mask_coefficient"] = torch.cat([mask_head[i](x[i]).view(bs, self.nm, -1) for i in range(self.nl)], 2)
+        if int_head is not None:
+            bs = x[0].shape[0]
+            preds["int"] = torch.cat([int_head[i](x[i]).view(bs, self.nc * self.ni, -1) for i in range(self.nl)], 2)
+        return preds
+
+    def postprocess(self, preds: torch.Tensor) -> torch.Tensor:
+        """Select detections and append their intensity levels and mask coefficients.
+
+        Args:
+            preds (torch.Tensor): Predictions with shape (batch_size, num_anchors, 4 + nc + nc * ni + nm), ordered
+                as [x1, y1, x2, y2, class_probs, intensity_probs, mask_coefficients].
+
+        Returns:
+            (torch.Tensor): Processed predictions with shape
+                (batch_size, min(max_det, num_anchors), 8 + nm), ordered as
+                [x1, y1, x2, y2, max_class_prob, class_index, intensity_level, intensity_prob, mask_coefficients].
+        """
+        boxes, scores, intensity, mask_coefficient = preds.split(
+            [4, self.nc, self.nc * self.ni, self.nm], dim=-1
+        )
+        scores, conf, idx = self.get_topk_index(scores, self.max_det)
+        boxes = self._gather(boxes, idx)
+        batch_size, num_anchors = preds.shape[:2]
+        intensity = intensity.view(batch_size, num_anchors, self.nc, self.ni)
+        intensity = intensity.gather(
+            dim=1, index=idx[..., None, None].expand(-1, -1, self.nc, self.ni)
+        )
+        intensity = intensity.gather(dim=2, index=conf.long()[..., None].expand(-1, -1, 1, self.ni)).squeeze(2)
+        int_prob, int_level = intensity.max(dim=-1, keepdim=True)
+        mask_coefficient = self._gather(mask_coefficient, idx)
+        return torch.cat((boxes, scores, conf, int_level + 1, int_prob, mask_coefficient), dim=-1)
+
+    def fuse(self) -> None:
+        """Remove the one-to-many heads for inference optimization."""
+        self.cv2 = self.cv3 = self.cv4 = self.cv5 = None
 
 
 class WorldDetect(Detect):

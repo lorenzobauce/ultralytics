@@ -217,6 +217,22 @@ def bbox_iou(
     return iou  # IoU
 
 
+def match_predictions_to_targets(
+    pred_cls: torch.Tensor, target_cls: torch.Tensor, iou: torch.Tensor, threshold: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Match predictions to targets by class and IoU at a single threshold."""
+    iou = (iou * (target_cls[:, None] == pred_cls)).cpu().numpy()
+    matches = np.array(np.nonzero(iou >= threshold)).T
+    if len(matches) > 1:
+        matches = matches[iou[matches[:, 0], matches[:, 1]].argsort()[::-1]]
+        matches = matches[np.unique(matches[:, 1], return_index=True)[1]]
+        matches = matches[np.unique(matches[:, 0], return_index=True)[1]]
+    return (
+        torch.as_tensor(matches[:, 0], dtype=torch.long, device=target_cls.device),
+        torch.as_tensor(matches[:, 1], dtype=torch.long, device=pred_cls.device),
+    )
+
+
 def mask_iou(mask1: torch.Tensor, mask2: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
     """Calculate masks IoU.
 
@@ -741,6 +757,11 @@ def plot_pr_curve(
     save_dir: Path = Path("pr_curve.svg"),
     names: dict[int, str] | None = None,
     on_plot=None,
+    legend_only: list[str] | None = None,
+    force_legend: bool = False,
+    aggregate_label: str = "all classes",
+    ap_label: str = "mAP@0.5",
+    show_ap: bool = True,
 ):
     """Plot precision-recall curve.
 
@@ -751,8 +772,27 @@ def plot_pr_curve(
         save_dir (Path, optional): Path to save the plot.
         names (dict[int, str], optional): Dictionary mapping class indices to class names.
         on_plot (callable, optional): Function to call after plot is saved.
+        legend_only (list[str], optional): Labels to show without drawing corresponding curves.
+        force_legend (bool, optional): Whether to show per-class entries for any number of classes.
+        aggregate_label (str, optional): Label for the aggregate curve.
+        ap_label (str, optional): Name of the aggregate average-precision metric.
+        show_ap (bool, optional): Whether to append per-class AP values to legend labels.
     """
-    _plot_curve(px, py, names, "Recall", "Precision", save_dir, on_plot, ap)
+    _plot_curve(
+        px,
+        py,
+        names,
+        "Recall",
+        "Precision",
+        save_dir,
+        on_plot,
+        ap,
+        legend_only,
+        force_legend,
+        aggregate_label,
+        ap_label,
+        show_ap,
+    )
 
 
 def plot_mc_curve(
@@ -763,6 +803,9 @@ def plot_mc_curve(
     xlabel: str = "Confidence",
     ylabel: str = "Metric",
     on_plot=None,
+    legend_only: list[str] | None = None,
+    force_legend: bool = False,
+    aggregate_label: str = "all classes",
 ):
     """Plot metric-confidence curve.
 
@@ -775,26 +818,59 @@ def plot_mc_curve(
         ylabel (str, optional): Y-axis label.
         on_plot (callable, optional): Function to call after plot is saved.
     """
-    _plot_curve(px, py, names, xlabel, ylabel, save_dir, on_plot)
+    _plot_curve(
+        px,
+        py,
+        names,
+        xlabel,
+        ylabel,
+        save_dir,
+        on_plot,
+        legend_only=legend_only,
+        force_legend=force_legend,
+        aggregate_label=aggregate_label,
+    )
 
 
-def _plot_curve(x, ys, names, xlabel, ylabel, file, on_plot, ap=None):
+def _plot_curve(
+    x,
+    ys,
+    names,
+    xlabel,
+    ylabel,
+    file,
+    on_plot,
+    ap=None,
+    legend_only=None,
+    force_legend=False,
+    aggregate_label="all classes",
+    ap_label="mAP@0.5",
+    show_ap=True,
+):
     """Plot individual validation curves beneath the highlighted aggregate."""
     ys = np.asarray(ys)
-    mean = ys.mean(0)
+    mean = ys.mean(0) if len(ys) else np.zeros_like(x)
     if ap is not None:
         title, kind = "Precision–recall curve", "pr_curve"
-        label = f"{ap[:, 0].mean():.1%} mAP50"
+        ap = np.asarray(ap)
+        score = float(ap[:, 0].mean()) if ap.size else 0.0
+        label = f"{score:.1%} {ap_label}"
     else:
         mean = smooth(mean, 0.1)
         title, kind = f"{ylabel} vs. {xlabel.lower()}", f"{ylabel.lower()}_curve"
         label = f"{mean.max():.1%} at {x[mean.argmax()]:.3f}"
     entries = []
-    if len(ys) <= len(Plots.palette):
+    legend_only = legend_only or []
+    if force_legend or len(ys) <= len(Plots.palette):
         for i in range(len(ys)):
             name = names[i] if names and len(names) == len(ys) else str(i)
-            entries.append((f"{name} {ap[i, 0]:.3f}" if ap is not None else name, Plots.palette[i]))
-    summary = f"{label}   ·   {len(ys):,} class{'es' if len(ys) != 1 else ''}"
+            if ap is not None and show_ap and i < len(ap):
+                name = f"{name} {ap[i, 0]:.3f}"
+            entries.append((name, Plots.palette[i % len(Plots.palette)]))
+    entries.extend(
+        (name, Plots.palette[i % len(Plots.palette)]) for i, name in enumerate(legend_only, start=len(entries))
+    )
+    summary = f"{aggregate_label}: {label}   ·   {len(ys):,} class{'es' if len(ys) != 1 else ''}"
 
     def draw(chart):
         chart.panel(title, summary)
@@ -804,9 +880,10 @@ def _plot_curve(x, ys, names, xlabel, ylabel, file, on_plot, ap=None):
         for y, (_, color) in zip(ys, entries):
             chart.line(project(x, y), Plots.tint(color, 0.65), 2)
         chart.line(project(x, mean), Plots.models[0], 5)
-        chart.legend([("Average", Plots.models[0]), *entries], 892)
+        chart.legend([(aggregate_label, Plots.models[0]), *entries], None if force_legend else 892)
 
-    Plots.save(file, 956, 956, draw, on_plot)
+    height = 956 + 32 * (len(entries) + 1) if force_legend else 956
+    Plots.save(file, 956, height, draw, on_plot)
     if on_plot:
         data = {"type": kind, "x": x.tolist(), "y": ys.tolist()}
         if ap is not None:
@@ -1915,3 +1992,163 @@ class DepthMetrics(SimpleClass, DataExportMixin):
     def summary(self, normalize: bool = True, decimals: int = 5) -> list[dict]:
         """Return a single-row summary of global depth metrics."""
         return [{k.split("/")[-1]: round(v, decimals) for k, v in self._results.items()}]
+
+
+class IntensityMetricsMixin:
+    """Mixin for calculating intensity classification metrics on detection-matched objects."""
+
+    def __init__(self, ni: int | None = None, names: dict[int, str] | None = None) -> None:
+        """Initialize intensity metrics with class names and intensity levels."""
+        super().__init__(names)
+        self.int = Metric()
+        self.int_curve = Metric()
+        self.int_by_cls: dict[int, Metric] = {}
+        self.ni = ni if ni is not None else 10
+        self.intensity_mask: np.ndarray | None = None
+        self.stats.update(tp_i=[], conf_i=[], pred_lvl=[], target_lvl=[], int_by_cls=[])
+
+    def process(self, save_dir: Path = Path("."), plot: bool = False, on_plot=None) -> dict[str, np.ndarray]:
+        """Process detection-matched intensity predictions and update intensity metrics."""
+        stats = super().process(save_dir, plot, on_plot)
+        self.int.nc = self.ni
+        self.int.update(
+            ap_per_class(
+                stats["tp_i"],
+                stats["conf_i"],
+                stats["pred_lvl"],
+                stats["target_lvl"],
+                names={level: f"Intensity {level + 1}" for level in range(self.ni)},
+            )[2:]
+        )
+
+        intensity_mask = (
+            np.ones((len(self.names), self.ni), dtype=bool)
+            if self.intensity_mask is None
+            else np.asarray(self.intensity_mask, dtype=bool)
+        )
+        if intensity_mask.shape != (len(self.names), self.ni):
+            raise ValueError(f"intensity_mask must have shape {(len(self.names), self.ni)}, got {intensity_mask.shape}.")
+        combo_names = {
+            class_id * self.ni + level: f"{self.names.get(class_id, str(class_id))} {level + 1}"
+            for class_id, level in zip(*np.nonzero(intensity_mask))
+        }
+        matched_classes = stats["int_by_cls"].astype(int)
+        pred_combo = matched_classes * self.ni + stats["pred_lvl"].astype(int)
+        target_combo = matched_classes * self.ni + stats["target_lvl"].astype(int)
+        curve_results = ap_per_class(
+            stats["tp_i"],
+            stats["conf_i"],
+            pred_combo,
+            target_combo,
+            names=combo_names,
+        )
+        self.int_curve.update(curve_results[2:])
+        unique_combos = curve_results[6]
+        curve_names = {
+            i: combo_names[combo_id] for i, combo_id in enumerate(unique_combos) if combo_id in combo_names
+        }
+        legend_only = [name for combo_id, name in combo_names.items() if combo_id not in unique_combos]
+        if plot:
+            plot_pr_curve(
+                curve_results[10],
+                curve_results[11],
+                curve_results[5],
+                save_dir / "IntensityPR_curve.svg",
+                curve_names,
+                on_plot=on_plot,
+                legend_only=legend_only,
+                force_legend=True,
+                aggregate_label="all combinations",
+                ap_label="AP",
+                show_ap=False,
+            )
+            for curve, suffix, ylabel in (
+                (curve_results[9], "F1", "F1"),
+                (curve_results[7], "P", "Precision"),
+                (curve_results[8], "R", "Recall"),
+            ):
+                plot_mc_curve(
+                    curve_results[10],
+                    curve,
+                    save_dir / f"Intensity{suffix}_curve.svg",
+                    curve_names,
+                    ylabel=ylabel,
+                    on_plot=on_plot,
+                    legend_only=legend_only,
+                    force_legend=True,
+                    aggregate_label="all combinations",
+                )
+
+        self.int_by_cls = {}
+        for cls in np.unique(stats["int_by_cls"]):
+            mask = stats["int_by_cls"] == cls
+            metric = Metric()
+            metric.update(
+                ap_per_class(
+                    stats["tp_i"][mask],
+                    stats["conf_i"][mask],
+                    stats["pred_lvl"][mask],
+                    stats["target_lvl"][mask],
+                    names={level: f"Intensity {level + 1}" for level in range(self.ni)},
+                )[2:]
+            )
+            metric.nc = self.ni
+            self.int_by_cls[int(cls)] = metric
+        return stats
+
+    @property
+    def keys(self) -> list[str]:
+        """Return a list of keys for accessing intensity metrics."""
+        return [*super().keys, "metrics/precision(I)", "metrics/recall(I)", "metrics/F1(I)"]
+
+    def mean_results(self) -> list[float]:
+        """Return the mean detection and intensity results."""
+        f1 = float(self.int.f1.mean()) if len(self.int.f1) else 0.0
+        return super().mean_results() + [self.int.mp, self.int.mr, f1]
+
+    def class_result(self, i: int) -> list[float]:
+        """Return class metrics with intensity metrics averaged over its levels."""
+        results = list(super().class_result(i))
+        metric = self.int_by_cls.get(int(self.ap_class_index[i]))
+        if metric is None:
+            return results + [0.0] * 3
+        f1 = float(metric.f1.mean()) if len(metric.f1) else 0.0
+        return results + [metric.mp, metric.mr, f1]
+
+    def summary(self, normalize: bool = True, decimals: int = 5) -> list[dict[str, Any]]:
+        """Return the standard summary with per-class intensity classification metrics."""
+        summary = super().summary(normalize, decimals)
+        for i, row in enumerate(summary):
+            precision, recall, f1 = self.class_result(i)[-3:]
+            row.update(
+                {
+                    "Intensity-P": round(precision, decimals),
+                    "Intensity-R": round(recall, decimals),
+                    "Intensity-F1": round(f1, decimals),
+                }
+            )
+        return summary
+
+    @property
+    def curves(self) -> list[str]:
+        """Return a list of curves for accessing specific metrics curves."""
+        return [
+            *super().curves,
+            "Precision-Recall(I)",
+            "F1-Confidence(I)",
+            "Precision-Confidence(I)",
+            "Recall-Confidence(I)",
+        ]
+
+    @property
+    def curves_results(self) -> list[list]:
+        """Return a list of computed performance metrics and statistics."""
+        return super().curves_results + self.int_curve.curves_results
+
+
+class DetIntMetrics(IntensityMetricsMixin, DetMetrics):
+    """Calculate and aggregate detection and intensity metrics over a given set of classes."""
+
+
+class SegmentIntMetrics(IntensityMetricsMixin, SegmentMetrics):
+    """Calculate and aggregate detection, segmentation, and intensity metrics over a given set of classes."""

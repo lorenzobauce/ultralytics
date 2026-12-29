@@ -61,7 +61,7 @@ SOLUTION_MAP = {
 
 # Define valid tasks and modes, ordered as they appear across the docs and Ultralytics Platform
 MODES = ("train", "val", "predict", "export", "track", "benchmark")
-TASKS = ("detect", "segment", "semantic", "depth", "classify", "pose", "obb")
+TASKS = ("detect", "segment", "semantic", "depth", "classify", "pose", "obb", "detect-intensity", "segment-intensity")
 TRACK_TASKS = ("detect", "segment", "pose", "obb")  # tasks whose results carry boxes, so mode=track accepts them
 TASK2DATA = {
     "detect": "coco8.yaml",
@@ -71,6 +71,8 @@ TASK2DATA = {
     "classify": "imagenet10",
     "pose": "coco8-pose.yaml",
     "obb": "dota8.yaml",
+    "detect-intensity": "coco8.yaml",
+    "segment-intensity": "coco8-seg.yaml",
 }
 TASK2CALIBRATIONDATA = {
     "detect": "coco128.yaml",
@@ -80,6 +82,8 @@ TASK2CALIBRATIONDATA = {
     "classify": "imagenet100",
     "pose": "coco8-pose.yaml",
     "obb": "dota128.yaml",
+    "detect-intensity": "coco128.yaml",
+    "segment-intensity": "coco128-seg.yaml",
 }
 TASK2MODEL = {
     "detect": "yolo26n.pt",
@@ -89,6 +93,8 @@ TASK2MODEL = {
     "classify": "yolo26n-cls.pt",
     "pose": "yolo26n-pose.pt",
     "obb": "yolo26n-obb.pt",
+    "detect-intensity": "yolo26-det-int.yaml",
+    "segment-intensity": "yolo26-seg-int.yaml",
 }
 TASK2METRIC = {
     "detect": "metrics/mAP50-95(B)",
@@ -98,6 +104,8 @@ TASK2METRIC = {
     "classify": "metrics/accuracy_top1",
     "pose": "metrics/mAP50-95(P)",
     "obb": "metrics/mAP50-95(B)",
+    "detect-intensity": "metrics/mAP50-95(B)",
+    "segment-intensity": "metrics/mAP50-95(M)",
 }
 
 ARGV = sys.argv or ["", ""]  # sometimes sys.argv = []
